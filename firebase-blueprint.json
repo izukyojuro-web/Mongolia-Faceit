@@ -1,0 +1,191 @@
+{
+  "entities": {
+    "PlayerPublic": {
+      "title": "PlayerPublic",
+      "description": "Public competitive player identity card synced to Firestore without PII or client-mutable stats.",
+      "type": "object",
+      "properties": {
+        "playerId": {
+          "type": "string",
+          "description": "Firebase UID of the player",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "nickname": {
+          "type": "string",
+          "description": "Display nickname",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "avatar": {
+          "type": "string",
+          "description": "Avatar image URL or preset path",
+          "maxLength": 512
+        },
+        "avatarFrame": {
+          "type": "string",
+          "description": "Equipped profile frame ID",
+          "maxLength": 64
+        },
+        "standoffId": {
+          "type": "string",
+          "description": "Submitted Standoff 2 UID if linked",
+          "maxLength": 24
+        },
+        "standoffVerified": {
+          "type": "boolean",
+          "description": "Whether Standoff 2 ownership is verified"
+        },
+        "isVerified": {
+          "type": "boolean"
+        },
+        "isPremium": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "playerId",
+        "nickname",
+        "isVerified",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Private authenticated user settings and account metadata.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["player", "moderator", "admin"]
+        },
+        "selectedFrameId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "equippedBadgeIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "maxItems": 6
+        },
+        "showcasedTrophyIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "maxItems": 6
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "role",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StandoffAccountDoc": {
+      "title": "StandoffAccountDoc",
+      "description": "User-submitted or authorized-provider Standoff 2 account link record.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "gameUid": {
+          "type": "string",
+          "pattern": "^[0-9]{6,15}$",
+          "minLength": 6,
+          "maxLength": 15
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["manual", "authorized_api"]
+        },
+        "verifiedStatus": {
+          "type": "string",
+          "enum": ["unverified", "pending", "verified"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "gameUid",
+        "nickname",
+        "sourceType",
+        "verifiedStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/players_public/{playerId}": {
+      "schema": {
+        "$ref": "#/entities/PlayerPublic"
+      },
+      "description": "Public competitive player identity cards (zero PII)."
+    },
+    "/users_private/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserPrivate"
+      },
+      "description": "Private user account preferences and role metadata (owner/admin only)."
+    },
+    "/standoff_accounts/{userId}": {
+      "schema": {
+        "$ref": "#/entities/StandoffAccountDoc"
+      },
+      "description": "Linked Standoff 2 UID records per user (owner/admin only)."
+    }
+  }
+}

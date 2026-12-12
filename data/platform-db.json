@@ -1,0 +1,74 @@
+{
+  "adminClaimHash": null,
+  "adminClaimSalt": null,
+  "players": [
+    {
+      "id": "u-1795643753589-8bd7",
+      "email": "izukyojuro@gmail.com",
+      "passwordHash": "902a19706db1cb6300bb7e1d9587043c50710842013fded1d3c1c575103f4e9dbce1091030bd99f25bfa89c569cec8afb56a2652e289de782436f9b6a8926eb9",
+      "passwordSalt": "f30d9670aeccab35cd748a1420e1ac3d",
+      "username": "izu",
+      "standoffId": "882838",
+      "avatarUrl": "/src/assets/images/avatar_operator_one_1795641544372.jpg",
+      "elo": 1000,
+      "matchesPlayed": 0,
+      "wins": 0,
+      "kills": 0,
+      "deaths": 0,
+      "role": "admin",
+      "isBanned": false,
+      "teamId": null,
+      "region": "Ulaanbaatar",
+      "recentEloHistory": [
+        1000
+      ],
+      "isDemo": false,
+      "coins": 200,
+      "vipExpiresAt": null,
+      "doubleEloMatches": 0,
+      "eloShieldMatches": 0,
+      "customTitle": null,
+      "unlockedTitles": []
+    }
+  ],
+  "teams": [],
+  "matches": [],
+  "tournaments": [],
+  "reports": [],
+  "notifications": [
+    {
+      "id": "n-welcome",
+      "userId": null,
+      "category": "system",
+      "title": "Standoff2 Faceit Монгол Лиг",
+      "body": "Зөвхөн бүртгэлтэй бодит тоглогчид хоорондоо лобби үүсгэж өрсөлдөнө.",
+      "targetPage": "play",
+      "isRead": false,
+      "readBy": [],
+      "createdAt": "2026-11-26T13:29:45.056Z"
+    }
+  ],
+  "lobbies": [],
+  "queue": [],
+  "news": [
+    {
+      "id": "news-1",
+      "category": "Matchmaking",
+      "title": "Live Queue, Captain Veto & Tournament Brackets Active",
+      "summary": "Queue directly for Allies 2v2, Competitive 5v5, or Tournament 5v5, pass the 15s Ready Check, run alternating captain map vetoes, and climb seasonal ELO.",
+      "publishedAt": "2026-11-26",
+      "isDemo": false
+    },
+    {
+      "id": "news-2",
+      "category": "Competitive Integrity",
+      "title": "Verified Custom Rooms & Dynamic ELO Calibration",
+      "summary": "Captains submit real match scores with scoreboard screenshots. Verified results apply dynamic ELO rating adjustments and advance tournament brackets automatically.",
+      "publishedAt": "2026-11-26",
+      "isDemo": false
+    }
+  ],
+  "shopOrders": [],
+  "adminCommandLogs": [],
+  "teamInvites": []
+}

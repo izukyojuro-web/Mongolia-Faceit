@@ -1,0 +1,6 @@
+{
+  "name": "MONGOL FACEIT",
+  "description": "Competitive Standoff 2 esports platform for Mongolia featuring matchmaking, custom-room lobbies, ELO rankings, teams, and tournaments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

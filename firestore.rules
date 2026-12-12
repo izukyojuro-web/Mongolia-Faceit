@@ -1,0 +1,208 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Auth Helpers
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isVerifiedUser() {
+      return isAuthenticated() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'izukyojuro@gmail.com';
+    }
+
+    // Input & Schema Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9._:-]+$');
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidPlayerPublic(data, playerId) {
+      return data.keys().hasAll([
+          'playerId',
+          'nickname',
+          'isVerified',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'playerId',
+          'nickname',
+          'avatar',
+          'avatarFrame',
+          'standoffId',
+          'standoffVerified',
+          'isVerified',
+          'isPremium',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.playerId == playerId
+        && isValidId(data.playerId)
+        && data.nickname is string
+        && data.nickname.size() >= 2
+        && data.nickname.size() <= 32
+        && isOptionalString(data, 'avatar', 512)
+        && isOptionalString(data, 'avatarFrame', 64)
+        && isOptionalString(data, 'standoffId', 24)
+        && (!('standoffVerified' in data) || data.standoffVerified is bool)
+        && (!('isPremium' in data) || data.isPremium is bool)
+        && data.isVerified is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'role',
+          'selectedFrameId',
+          'equippedBadgeIds',
+          'showcasedTrophyIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.role in ['player', 'moderator', 'admin']
+        && isOptionalString(data, 'selectedFrameId', 64)
+        && (!('equippedBadgeIds' in data) || (data.equippedBadgeIds is list && data.equippedBadgeIds.size() <= 6))
+        && (!('showcasedTrophyIds' in data) || (data.showcasedTrophyIds is list && data.showcasedTrophyIds.size() <= 6))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStandoffAccount(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'gameUid',
+          'nickname',
+          'sourceType',
+          'verifiedStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'gameUid',
+          'nickname',
+          'avatarUrl',
+          'sourceType',
+          'verifiedStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.gameUid is string
+        && data.gameUid.matches('^[0-9]{6,15}$')
+        && data.nickname is string
+        && data.nickname.size() >= 2
+        && data.nickname.size() <= 32
+        && isOptionalString(data, 'avatarUrl', 512)
+        && data.sourceType in ['manual', 'authorized_api']
+        && data.verifiedStatus in ['unverified', 'pending', 'verified']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Public competitive player identity cards (zero PII)
+    match /players_public/{playerId} {
+      allow get: if isVerifiedUser();
+      allow list: if isVerifiedUser() && request.query.limit != null && request.query.limit <= 50;
+      allow create: if (isOwner(playerId) || isAdmin())
+        && isValidPlayerPublic(request.resource.data, playerId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && (isAdmin() || (
+          request.resource.data.isVerified == false
+          && (!('isPremium' in request.resource.data) || request.resource.data.isPremium == false)
+          && (!('standoffVerified' in request.resource.data) || request.resource.data.standoffVerified == false)
+        ));
+      allow update: if (isOwner(playerId) || isAdmin())
+        && isValidPlayerPublic(request.resource.data, playerId)
+        && request.resource.data.playerId == resource.data.playerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (isAdmin() || (
+          request.resource.data.isVerified == resource.data.isVerified
+          && request.resource.data.get('isPremium', false) == resource.data.get('isPremium', false)
+          && request.resource.data.get('standoffVerified', false) == resource.data.get('standoffVerified', false)
+        ));
+      allow delete: if isAdmin();
+    }
+
+    // Private user settings and role metadata
+    match /users_private/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if (isOwner(userId) || isAdmin())
+        && isValidUserPrivate(request.resource.data, userId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && (isAdmin() || (
+          request.resource.data.email == request.auth.token.email
+          && request.resource.data.role == 'player'
+        ));
+      allow update: if (isOwner(userId) || isAdmin())
+        && isValidUserPrivate(request.resource.data, userId)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (isAdmin() || request.resource.data.role == resource.data.role);
+      allow delete: if isAdmin();
+    }
+
+    // Linked Standoff 2 UID records per user
+    match /standoff_accounts/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if (isOwner(userId) || isAdmin())
+        && isValidStandoffAccount(request.resource.data, userId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && (isAdmin() || (
+          request.resource.data.sourceType == 'manual'
+          && request.resource.data.verifiedStatus == 'unverified'
+        ));
+      allow update: if (isOwner(userId) || isAdmin())
+        && isValidStandoffAccount(request.resource.data, userId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (isAdmin() || (
+          request.resource.data.sourceType == 'manual'
+          && request.resource.data.verifiedStatus == 'unverified'
+        ));
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // Connectivity probe document
+    match /test/connection {
+      allow get: if isAuthenticated();
+      allow list, write: if false;
+    }
+  }
+}
