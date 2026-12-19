@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Language } from '../i18n/translations';
+import { buildApiUrl, buildWsUrl, isCrossOriginApi } from '../lib/apiBase';
 import { consumeFirebaseRedirectResult, signOutFirebaseClient } from '../lib/firebaseAuth';
 import {
   ensureAudioUnlockListeners,
@@ -624,16 +625,17 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const apiFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    const targetUrl = buildApiUrl(url);
     const headers = new Headers(init.headers);
     headers.set('Content-Type', 'application/json');
     headers.set('X-Requested-With', 'Standoff2Faceit');
     if (tokenRef.current) {
       headers.set('Authorization', `Bearer ${tokenRef.current}`);
     }
-    return fetch(url, {
+    return fetch(targetUrl, {
       ...init,
       headers,
-      credentials: 'same-origin',
+      credentials: isCrossOriginApi() ? 'include' : 'same-origin',
     });
   }, []);
 
@@ -751,14 +753,15 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let disposed = false;
+    let reconnectAttempt = 0;
 
     const connect = () => {
       if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      ws = new WebSocket(buildWsUrl());
       wsRef.current = ws;
 
       ws.onopen = () => {
+        reconnectAttempt = 0;
         setWsConnected(true);
         sendWsAuth();
       };
@@ -792,7 +795,9 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (wsRef.current === ws) wsRef.current = null;
         setWsConnected(false);
         if (!disposed) {
-          reconnectTimer = window.setTimeout(connect, 2000);
+          const delayMs = Math.min(30_000, 2000 * Math.pow(2, reconnectAttempt));
+          reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+          reconnectTimer = window.setTimeout(connect, delayMs);
         }
       };
     };
@@ -1015,20 +1020,34 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const signInWithFirebaseGoogle = useCallback(
     async (idToken: string): Promise<ActionResult> => {
       const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 15_000);
+      // Allow up to 45s for Render free-tier cold starts on first login
+      const timeout = window.setTimeout(() => controller.abort(), 45_000);
       try {
         const res = await apiFetch('/api/auth/firebase-session', {
           method: 'POST',
           body: JSON.stringify({ idToken }),
           signal: controller.signal,
         });
-        const data = (await res.json().catch(() => ({}))) as {
-          user?: PlayerProfile;
-          token?: string;
-          error?: string;
-        };
-        if (!res.ok || !data.user || !data.token) {
-          return { ok: false, error: data.error ?? 'Google sign-in verification failed.' };
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const isJson = contentType.includes('application/json');
+        const data = isJson
+          ? ((await res.json().catch(() => ({}))) as {
+              user?: PlayerProfile;
+              token?: string;
+              error?: string;
+              code?: string;
+            })
+          : {};
+        if (!res.ok || !isJson || !data.user || !data.token) {
+          const target = buildApiUrl('/api/auth/firebase-session');
+          const fallbackErr = !isJson
+            ? `Backend returned non-JSON response (HTTP ${res.status}) from ${target}. Check VITE_API_BASE_URL / Render server status.`
+            : res.status === 404
+            ? `Backend API route (${target}) was not found (404).`
+            : res.status === 502 || res.status === 503
+            ? `Backend server unavailable (HTTP ${res.status}). Wait a moment if Render is waking up.`
+            : `Google sign-in verification failed (HTTP ${res.status}).`;
+          return { ok: false, error: data.error ?? fallbackErr };
         }
         tokenRef.current = data.token;
         sendWsAuth();
@@ -1041,11 +1060,12 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: true };
       } catch (err: unknown) {
         const isTimeout = err instanceof Error && err.name === 'AbortError';
+        const target = buildApiUrl('/api/auth/firebase-session');
         return {
           ok: false,
           error: isTimeout
-            ? 'Google verification request timed out. Please try again.'
-            : 'Network error verifying Google account.',
+            ? 'Google verification request timed out (server may be waking up). Please retry.'
+            : `Network or CORS error reaching ${target}. Check Render CORS / VITE_API_BASE_URL.`,
         };
       } finally {
         window.clearTimeout(timeout);
@@ -2300,17 +2320,8 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
 
     try {
-      const headers = new Headers();
-      headers.set('Content-Type', 'application/json');
-      headers.set('X-Requested-With', 'Standoff2Faceit');
-      if (tokenRef.current) {
-        headers.set('Authorization', `Bearer ${tokenRef.current}`);
-      }
-
-      const res = await fetch('/api/ai/chat', {
+      const res = await apiFetch('/api/ai/chat', {
         method: 'POST',
-        headers,
-        credentials: 'same-origin',
         signal: abortController.signal,
         body: JSON.stringify({
           language,
@@ -2323,7 +2334,11 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
         let errText =
-          language === 'mn'
+          res.status === 404
+            ? language === 'mn'
+              ? 'ChatLock AI API (/api/ai/chat) олдсонгүй (404). Backend deployment-ээ шалгана уу.'
+              : 'ChatLock AI API (/api/ai/chat) returned 404.'
+            : language === 'mn'
             ? 'ChatLock-оос хариу авахад алдаа гарлаа.'
             : 'Could not reach ChatLock right now.';
         try {

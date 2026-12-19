@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
-import type { Request, Response, NextFunction } from 'express';
-import { createServer as createViteServer } from 'vite';
+import type { Express, Request, Response, NextFunction } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   getApp as getFirebaseAdminApp,
@@ -55,6 +57,26 @@ import {
 } from './server/aiModerator';
 
 dotenv.config();
+
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+const SERVER_DIR = (() => {
+  try {
+    return path.dirname(fileURLToPath(import.meta.url));
+  } catch {
+    return process.cwd();
+  }
+})();
+
+let bundledFirebaseProjectId = '';
+try {
+  const reqModule = createRequire(import.meta.url);
+  const loadedCfg = reqModule('./firebase-applet-config.json') as { projectId?: string };
+  if (typeof loadedCfg?.projectId === 'string') {
+    bundledFirebaseProjectId = loadedCfg.projectId.trim();
+  }
+} catch {
+  // Fallback to filesystem lookup in getFirebaseAuthVerifier()
+}
 
 const OWNER_ADMIN_EMAIL = 'izukyojuro@gmail.com';
 
@@ -815,24 +837,66 @@ function sanitizeProofImageInput(
   };
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const SOURCE_DATA_DIR = path.resolve(process.cwd(), 'data');
+const SOURCE_DB_PATH = path.join(SOURCE_DATA_DIR, 'platform-db.json');
+const DATA_DIR = IS_VERCEL
+  ? path.join(os.tmpdir(), 'mongol-faceit-data')
+  : SOURCE_DATA_DIR;
 const DB_PATH = path.join(DATA_DIR, 'platform-db.json');
-const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET =
+  process.env.SESSION_SECRET?.trim() ||
+  (IS_VERCEL
+    ? crypto
+        .createHash('sha256')
+        .update(
+          `${process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_GIT_REPO_ID || 'mongolia-faceit'}:${bundledFirebaseProjectId || 'firebase'}:mf-session-v1`
+        )
+        .digest('hex')
+    : crypto.randomBytes(32).toString('hex'));
 const READY_CHECK_DURATION_MS = 15_000;
 const DRAFT_PICK_DURATION_MS = 15_000;
 
-function signSessionToken(userId: string): string {
-  const payload = Buffer.from(
-    JSON.stringify({
-      uid: userId,
-      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
-    })
-  ).toString('base64url');
+interface SessionTokenClaims {
+  uid: string;
+  exp: number;
+  email?: string;
+  username?: string;
+  avatarUrl?: string;
+  role?: UserRole;
+}
+
+function signSessionToken(playerOrId: DbPlayer | string): string {
+  const player =
+    typeof playerOrId === 'string'
+      ? db.players.find((p) => p.id === playerOrId) ?? null
+      : playerOrId;
+  const userId = typeof playerOrId === 'string' ? playerOrId : playerOrId.id;
+  const safeAvatar =
+    player?.avatarUrl &&
+    player.avatarUrl.length <= 256 &&
+    !player.avatarUrl.startsWith('data:')
+      ? player.avatarUrl
+      : undefined;
+
+  const claims: SessionTokenClaims = {
+    uid: userId,
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    ...(player
+      ? {
+          email: player.email,
+          username: player.username,
+          avatarUrl: safeAvatar,
+          role: resolvePlayerRole(player.email, player.role),
+        }
+      : {}),
+  };
+
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifySessionToken(token: string | undefined | null): string | null {
+function verifySessionClaims(token: string | undefined | null): SessionTokenClaims | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -845,15 +909,23 @@ function verifySessionToken(token: string | undefined | null): string | null {
   const bufB = Buffer.from(expectedSig);
   if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      uid?: string;
-      exp?: number;
-    };
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Partial<SessionTokenClaims>;
     if (!parsed.uid || !parsed.exp || Date.now() > parsed.exp) return null;
-    return parsed.uid;
+    return {
+      uid: parsed.uid,
+      exp: parsed.exp,
+      email: typeof parsed.email === 'string' ? parsed.email : undefined,
+      username: typeof parsed.username === 'string' ? parsed.username : undefined,
+      avatarUrl: typeof parsed.avatarUrl === 'string' ? parsed.avatarUrl : undefined,
+      role: parsed.role,
+    };
   } catch {
     return null;
   }
+}
+
+function verifySessionToken(token: string | undefined | null): string | null {
+  return verifySessionClaims(token)?.uid ?? null;
 }
 
 function defaultNewsItems(): DbNewsItem[] {
@@ -948,10 +1020,19 @@ function generateUniqueMongolFaceitId(existingPlayers: DbPlayer[]): string {
 }
 
 function loadDb(): PlatformDb {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (fs.existsSync(DB_PATH)) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  } catch {
+    // Ignore read-only filesystem errors in serverless environments
+  }
+  const candidatePath = fs.existsSync(DB_PATH)
+    ? DB_PATH
+    : IS_VERCEL && fs.existsSync(SOURCE_DB_PATH)
+    ? SOURCE_DB_PATH
+    : null;
+  if (candidatePath) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(DB_PATH, 'utf8')) as PlatformDb;
+      const parsed = JSON.parse(fs.readFileSync(candidatePath, 'utf8')) as PlatformDb;
       if (parsed && Array.isArray(parsed.players)) {
         if (!Array.isArray(parsed.lobbies)) parsed.lobbies = [];
         let dirty = false;
@@ -1292,7 +1373,11 @@ function loadDb(): PlatformDb {
           dirty = true;
         }
         if (dirty) {
-          fs.writeFileSync(DB_PATH, JSON.stringify(parsed, null, 2), 'utf8');
+          try {
+            fs.writeFileSync(DB_PATH, JSON.stringify(parsed, null, 2), 'utf8');
+          } catch {
+            // Ignore write errors on read-only environments
+          }
         }
         return parsed;
       }
@@ -1301,16 +1386,29 @@ function loadDb(): PlatformDb {
     }
   }
   const initial = createSeedDb();
-  fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2), 'utf8');
+  try {
+    fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2), 'utf8');
+  } catch {
+    // Ignore write errors on read-only environments
+  }
   return initial;
 }
 
 const db: PlatformDb = loadDb();
 
+let dbWriteWarned = false;
 function saveDb(): void {
-  const tmpPath = `${DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf8');
-  fs.renameSync(tmpPath, DB_PATH);
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmpPath = `${DB_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf8');
+    fs.renameSync(tmpPath, DB_PATH);
+  } catch (err) {
+    if (!dbWriteWarned) {
+      dbWriteWarned = true;
+      console.warn('[saveDb] Non-persistent storage write skipped:', err instanceof Error ? err.message : err);
+    }
+  }
 }
 
 function sanitizePlayer(p: DbPlayer, includeEmail: boolean, includeStaffFields = false) {
@@ -1390,9 +1488,61 @@ function getRequestUser(req: Request): DbPlayer | null {
       token = cookies.mf_session;
     }
   }
-  const userId = verifySessionToken(token);
-  if (!userId) return null;
-  return db.players.find((p) => p.id === userId) ?? null;
+  const claims = verifySessionClaims(token);
+  if (!claims) return null;
+  const existing = db.players.find((p) => p.id === claims.uid);
+  if (existing) return existing;
+
+  // On Vercel serverless functions, different invocations may hit cold instances without /tmp DB.
+  // Hydrate the verified user identity from signed session claims so authenticated requests stay valid.
+  if (IS_VERCEL && claims.email) {
+    const byEmail = db.players.find(
+      (p) => p.email.toLowerCase() === claims.email!.toLowerCase()
+    );
+    if (byEmail) return byEmail;
+
+    const hydrated: DbPlayer = {
+      id: claims.uid,
+      mongolFaceitId: generateUniqueMongolFaceitId(db.players),
+      email: claims.email.toLowerCase(),
+      passwordHash: null,
+      passwordSalt: null,
+      username: claims.username || claims.email.split('@')[0] || 'Player',
+      standoffId: '',
+      avatarUrl: claims.avatarUrl || 'svg:obsidian',
+      elo: 1000,
+      xp: 0,
+      level: 1,
+      matchesPlayed: 0,
+      wins: 0,
+      kills: 0,
+      deaths: 0,
+      role: resolvePlayerRole(claims.email, claims.role),
+      isBanned: false,
+      teamId: null,
+      region: 'Ulaanbaatar',
+      recentEloHistory: [1000],
+      coins: 200,
+      vipExpiresAt: null,
+      premiumExpiresAt: null,
+      doubleEloMatches: 0,
+      eloShieldMatches: 0,
+      customTitle: null,
+      unlockedTitles: [],
+      isVerifiedPlayer: false,
+      equippedBadgeId: 'badge_founder_mn',
+      equippedFrameId: null,
+      equippedDecorationId: null,
+      showcaseTrophyIds: [],
+      unlockedAchievementIds: [],
+      lastSeenAt: new Date().toISOString(),
+    };
+    db.players.push(hydrated);
+    saveDb();
+    return hydrated;
+  }
+
+  return null;
 }
 
 function setSessionCookie(req: Request, res: Response, token: string): void {
@@ -2596,21 +2746,78 @@ function advanceTournamentBracketMatchup(
   return true;
 }
 
-async function bootstrap() {
+async function createExpressApp(): Promise<Express> {
   const app = express();
   app.set('trust proxy', 1);
+
+  const extraAllowedOrigins = new Set(
+    (process.env.ALLOWED_ORIGINS ?? '')
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+  const isAllowedOrigin = (origin: string): boolean => {
+    const clean = origin.trim().replace(/\/+$/, '');
+    if (extraAllowedOrigins.has(clean)) return true;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+        return true;
+      }
+      if (parsed.protocol === 'https:') {
+        if (
+          parsed.hostname === 'mongolia-faceit-red.vercel.app' ||
+          parsed.hostname.endsWith('.vercel.app') ||
+          parsed.hostname.endsWith('.onrender.com') ||
+          parsed.hostname.endsWith('.run.app')
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && isAllowedOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With'
+      );
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '16mb' }));
 
   // Health & State
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      firebaseConfigured: Boolean(getFirebaseAuthVerifier()),
+      geminiConfigured: Boolean(
+        process.env.GEMINI_API_KEY?.trim() &&
+          process.env.GEMINI_API_KEY.trim() !== 'MY_GEMINI_API_KEY'
+      ),
+    });
   });
 
   app.get('/api/state', (req, res) => {
     const user = getRequestUser(req);
     res.json({
       user: user ? sanitizePlayer(user, true) : null,
-      wsToken: user ? signSessionToken(user.id) : null,
+      wsToken: user ? signSessionToken(user) : null,
       state: buildPublicState(user?.id ?? null),
     });
   });
@@ -2620,7 +2827,7 @@ async function bootstrap() {
     const user = getRequestUser(req);
     res.json({
       user: user ? sanitizePlayer(user, true) : null,
-      wsToken: user ? signSessionToken(user.id) : null,
+      wsToken: user ? signSessionToken(user) : null,
     });
   });
 
@@ -2753,13 +2960,41 @@ async function bootstrap() {
     return `${proto}://${host}`;
   }
 
+  function getFirebaseProjectId(): string {
+    const envProjectId =
+      cleanEnvValue(process.env.FIREBASE_PROJECT_ID) ||
+      cleanEnvValue(process.env.VITE_FIREBASE_PROJECT_ID) ||
+      cleanEnvValue(process.env.GOOGLE_CLOUD_PROJECT);
+    if (envProjectId && envProjectId !== 'remixed-project-id') {
+      return envProjectId;
+    }
+    if (bundledFirebaseProjectId && bundledFirebaseProjectId !== 'remixed-project-id') {
+      return bundledFirebaseProjectId;
+    }
+    const candidatePaths = [
+      path.resolve(process.cwd(), 'firebase-applet-config.json'),
+      path.resolve(SERVER_DIR, 'firebase-applet-config.json'),
+      path.resolve(SERVER_DIR, '..', 'firebase-applet-config.json'),
+    ];
+    for (const cfgPath of candidatePaths) {
+      if (!fs.existsSync(cfgPath)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+        const projectId = typeof parsed?.projectId === 'string' ? parsed.projectId.trim() : '';
+        if (projectId && projectId !== 'remixed-project-id') {
+          return projectId;
+        }
+      } catch {
+        // try next candidate path
+      }
+    }
+    return '';
+  }
+
   function getFirebaseAuthVerifier(): FirebaseAdminAuth | null {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (!fs.existsSync(cfgPath)) return null;
+    const projectId = getFirebaseProjectId();
+    if (!projectId) return null;
     try {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-      const projectId = typeof parsed?.projectId === 'string' ? parsed.projectId.trim() : '';
-      if (!projectId || projectId === 'remixed-project-id') return null;
       const app = getFirebaseAdminApps().length
         ? getFirebaseAdminApp()
         : initializeFirebaseAdminApp({ projectId });
@@ -2957,10 +3192,8 @@ async function bootstrap() {
   }
 
   app.post('/api/auth/firebase-session', async (req, res) => {
-    const idToken =
-      typeof (req.body as Record<string, unknown>).idToken === 'string'
-        ? ((req.body as Record<string, unknown>).idToken as string).trim()
-        : '';
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const idToken = typeof body.idToken === 'string' ? body.idToken.trim() : '';
     if (!idToken) {
       res.status(400).json({ error: 'Missing Firebase ID token.' });
       return;
@@ -2968,7 +3201,11 @@ async function bootstrap() {
 
     const authVerifier = getFirebaseAuthVerifier();
     if (!authVerifier) {
-      res.status(503).json({ error: 'Firebase Authentication is not configured on the server.' });
+      console.error('[firebase-session] Firebase project ID missing; verifier unavailable.');
+      res.status(503).json({
+        error:
+          'Firebase Authentication is not configured on the server. Set FIREBASE_PROJECT_ID or include firebase-applet-config.json.',
+      });
       return;
     }
 
@@ -2989,7 +3226,7 @@ async function bootstrap() {
         return;
       }
 
-      const token = signSessionToken(player.id);
+      const token = signSessionToken(player);
       setSessionCookie(req, res, token);
       res.json({
         user: sanitizePlayer(player, true),
@@ -3000,6 +3237,8 @@ async function bootstrap() {
         typeof err === 'object' && err !== null && 'code' in err
           ? String((err as { code?: unknown }).code)
           : 'invalid_token';
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error(`[firebase-session] verifyIdToken failed (${code}): ${detail}`);
       res.status(401).json({
         error: `Invalid or expired Google sign-in token (${code}).`,
         code,
@@ -3177,7 +3416,7 @@ async function bootstrap() {
       }
 
       if (flow === 'redirect') {
-        const sessionToken = signSessionToken(player.id);
+        const sessionToken = signSessionToken(player);
         setSessionCookie(req, res, sessionToken);
         res.redirect(`/?oc=${encodeURIComponent(oneTimeCode)}`);
       } else {
@@ -3251,7 +3490,7 @@ async function bootstrap() {
       return;
     }
 
-    const token = signSessionToken(player.id);
+    const token = signSessionToken(player);
     setSessionCookie(req, res, token);
     res.json({
       user: sanitizePlayer(player, true),
@@ -5637,6 +5876,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const abortController = new AbortController();
@@ -8421,6 +8661,21 @@ async function bootstrap() {
   });
 
 
+  return app;
+}
+
+let cachedExpressAppPromise: Promise<Express> | null = null;
+
+export function getExpressApp(): Promise<Express> {
+  if (!cachedExpressAppPromise) {
+    cachedExpressAppPromise = createExpressApp();
+  }
+  return cachedExpressAppPromise;
+}
+
+async function startStandaloneServer() {
+  const app = await getExpressApp();
+
   // Create HTTP server & attach WebSocket server on port 3000
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
@@ -8680,7 +8935,8 @@ async function bootstrap() {
     });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !IS_VERCEL) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
@@ -8711,7 +8967,9 @@ async function bootstrap() {
   });
 }
 
-bootstrap().catch((err) => {
-  console.error('Failed to start Standoff2 Faceit server:', err);
-  process.exit(1);
-});
+if (!IS_VERCEL) {
+  startStandaloneServer().catch((err) => {
+    console.error('Failed to start Standoff2 Faceit server:', err);
+    process.exit(1);
+  });
+}

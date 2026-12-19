@@ -95,7 +95,7 @@ function getGeminiClient(): GoogleGenAI {
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new AiAdvisorError(
       503,
-      'Gemini API түлхүүр тохируулагдаагүй байна. Settings > Secrets хэсгээс GEMINI_API_KEY-г шалгана уу.'
+      'Gemini API түлхүүр (GEMINI_API_KEY) тохируулагдаагүй байна. Vercel Environment Variables эсвэл Settings > Secrets хэсэгт GEMINI_API_KEY-г нэмнэ үү.'
     );
   }
   if (!cachedClient || cachedApiKey !== apiKey) {
@@ -580,20 +580,61 @@ export async function streamChatLockReply(
         },
       });
 
-      const streamResponse = await chat.sendMessageStream({
-        message: lastParts,
-      });
+      const hasFallback = attempt < candidateModels.length - 1;
+      const attemptController = new AbortController();
+      const onParentAbort = () => attemptController.abort();
+      callbacks.signal?.addEventListener('abort', onParentAbort, { once: true });
 
-      for await (const chunk of streamResponse) {
-        if (callbacks.signal?.aborted) {
-          break;
+      const withFirstTokenTimeout = <T>(promise: Promise<T>): Promise<T> => {
+        if (!hasFallback) return promise;
+        return new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            attemptController.abort();
+            const err = new Error('Primary AI model first-token timeout');
+            (err as { status?: number }).status = 503;
+            reject(err);
+          }, 10_000);
+          promise.then(
+            (val) => {
+              clearTimeout(timer);
+              resolve(val);
+            },
+            (err) => {
+              clearTimeout(timer);
+              reject(err);
+            }
+          );
+        });
+      };
+
+      try {
+        const streamResponse = await withFirstTokenTimeout(
+          chat.sendMessageStream({
+            message: lastParts,
+            config: { abortSignal: attemptController.signal },
+          })
+        );
+
+        const iterator = streamResponse[Symbol.asyncIterator]();
+        while (true) {
+          const nextStep = !emittedAny && hasFallback
+            ? await withFirstTokenTimeout(iterator.next())
+            : await iterator.next();
+          if (nextStep.done) break;
+          if (callbacks.signal?.aborted) {
+            await iterator.return?.(undefined).catch(() => {});
+            break;
+          }
+          const chunk = nextStep.value;
+          const delta = typeof chunk.text === 'string' ? chunk.text : '';
+          if (delta) {
+            emittedAny = true;
+            fullText += delta;
+            callbacks.onDelta(delta);
+          }
         }
-        const delta = typeof chunk.text === 'string' ? chunk.text : '';
-        if (delta) {
-          emittedAny = true;
-          fullText += delta;
-          callbacks.onDelta(delta);
-        }
+      } finally {
+        callbacks.signal?.removeEventListener('abort', onParentAbort);
       }
 
       if (!fullText && !callbacks.signal?.aborted) {

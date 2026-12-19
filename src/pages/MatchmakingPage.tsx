@@ -12,7 +12,6 @@ import {
   Crosshair,
   Crown,
   ExternalLink,
-  Film,
   Flag,
   Hash,
   ImagePlus,
@@ -46,7 +45,6 @@ import {
 } from '../types/platform';
 import { AvatarDisplay, SafeImage } from '../components/AvatarDisplay';
 import { CaptainDraftBoard } from '../components/CaptainDraftBoard';
-import { MatchDemoVodReview } from '../components/MatchDemoVodReview';
 import { RankBadge } from '../components/RankBadge';
 import { ReadyCheckTimer } from '../components/ReadyCheckTimer';
 import { EmptyState, ErrorBanner } from '../components/StateViews';
@@ -205,14 +203,6 @@ export const MatchmakingPage: React.FC = () => {
   const [clearMatchesBusy, setClearMatchesBusy] = useState(false);
   const [matchCenterMsg, setMatchCenterMsg] = useState<string | null>(null);
   const [matchCenterErr, setMatchCenterErr] = useState<string | null>(null);
-  const [playWorkspaceTab, setPlayWorkspaceTab] = useState<'arena' | 'vod_review'>('arena');
-  const [vodMatchId, setVodMatchId] = useState<string | null>(null);
-
-  const openMatchVodReview = (matchId: string) => {
-    clearActiveMatch();
-    setVodMatchId(matchId);
-    setPlayWorkspaceTab('vod_review');
-  };
 
   useEffect(() => {
     if (!currentQueueEntry) return;
@@ -474,16 +464,6 @@ export const MatchmakingPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-              {activeMatch.status !== 'cancelled' && (
-                <button
-                  type="button"
-                  onClick={() => openMatchVodReview(activeMatch.id)}
-                  className="px-3.5 py-2 rounded-lg bg-[#20140d] hover:bg-[#ff5500] border border-[#ff5500]/55 text-xs font-bold text-[#ff7b33] hover:text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
-                >
-                  <Film className="w-3.5 h-3.5" />
-                  <span>{isMn ? 'Demo VOD Шинжилгээ' : 'Demo VOD Review'}</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => {
@@ -2269,54 +2249,6 @@ export const MatchmakingPage: React.FC = () => {
         </div>
       )}
 
-      {/* Workspace Tab Switcher: Matchmaking & Lobbies vs Demo VOD Review */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="segmented-shell inline-flex items-center gap-1 self-start">
-          <button
-            type="button"
-            onClick={() => setPlayWorkspaceTab('arena')}
-            className={`px-4 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
-              playWorkspaceTab === 'arena'
-                ? 'bg-[#ff5500] text-white'
-                : 'text-[#94a3b8] hover:text-white'
-            }`}
-          >
-            <Swords className="w-3.5 h-3.5" />
-            <span>{isMn ? 'Шууд дараалал & Лобби' : 'Live Queue & Lobbies'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setPlayWorkspaceTab('vod_review')}
-            className={`px-4 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
-              playWorkspaceTab === 'vod_review'
-                ? 'bg-[#ff5500] text-white'
-                : 'text-[#94a3b8] hover:text-white'
-            }`}
-          >
-            <Film className="w-3.5 h-3.5" />
-            <span>{isMn ? 'Match Demo VOD Шинжилгээ' : 'Match Demo VOD Review'}</span>
-          </button>
-        </div>
-
-        {playWorkspaceTab === 'vod_review' && (
-          <div className="text-xs text-[#94a3b8] font-mono-tabular">
-            {isMn
-              ? '2D тактикийн радар · Үеийн ухраалт & тоглогчийн байршил'
-              : '2D Tactical Radar · Round Timelines & Player Positioning'}
-          </div>
-        )}
-      </div>
-
-      {playWorkspaceTab === 'vod_review' ? (
-        <MatchDemoVodReview
-          matches={matches}
-          isMn={isMn}
-          language={language}
-          initialMatchId={vodMatchId}
-          onOpenMatchRoom={(matchId) => setActiveMatchById(matchId)}
-        />
-      ) : (
-        <>
       {/* SECTION 2: Dual-Column Play Command Deck (Live Queue Console + Custom Lobby Builder) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         {/* Left: Live Queue Console */}
@@ -3336,17 +3268,6 @@ export const MatchmakingPage: React.FC = () => {
                       </div>
 
                       <div className="flex flex-col sm:flex-row items-end sm:items-center gap-2 shrink-0">
-                        {m.status !== 'cancelled' && (
-                          <button
-                            type="button"
-                            onClick={() => openMatchVodReview(m.id)}
-                            className="px-3 py-2 rounded-lg bg-[#20140d] hover:bg-[#ff5500] border border-[#ff5500]/45 hover:border-[#ff5500] text-xs font-bold text-[#ff7b33] hover:text-white inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap transition-colors"
-                            title={isMn ? 'Тоглолтын Demo VOD үзэх' : 'Watch Match Demo VOD'}
-                          >
-                            <Film className="w-3.5 h-3.5 shrink-0" />
-                            <span>VOD</span>
-                          </button>
-                        )}
                         <button
                           type="button"
                           onClick={() => setActiveMatchById(m.id)}
@@ -3408,8 +3329,6 @@ export const MatchmakingPage: React.FC = () => {
           );
         })()}
       </section>
-        </>
-      )}
     </div>
   );
 };

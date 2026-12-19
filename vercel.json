@@ -1,0 +1,23 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/**/*.ts": {
+      "maxDuration": 60,
+      "includeFiles": "{firebase-applet-config.json,server/**,src/data/**,data/**}"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/auth/callback",
+      "destination": "/api/auth/callback"
+    },
+    {
+      "source": "/auth/popup-complete",
+      "destination": "/api/auth/popup-complete"
+    },
+    {
+      "source": "/((?!api/|assets/|src/assets/|favicon\\.ico|robots\\.txt|manifest\\.webmanifest).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

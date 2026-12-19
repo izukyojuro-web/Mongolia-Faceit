@@ -5,6 +5,7 @@ import {
   getRedirectResult,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type Auth,
 } from 'firebase/auth';
@@ -149,10 +150,13 @@ export async function signInWithGooglePopup(
           return;
         }
         if (code === 'auth/unauthorized-domain') {
+          const host = typeof window !== 'undefined' ? window.location.hostname : '';
           finish({
             ok: false,
             code,
-            error: 'This domain is not authorized for Firebase Google Sign-In yet.',
+            error: host
+              ? `Unauthorized domain (${host}). Add "${host}" in Firebase Console -> Authentication -> Settings -> Authorized domains.`
+              : 'This domain is not authorized for Firebase Google Sign-In yet.',
           });
           return;
         }
@@ -161,6 +165,31 @@ export async function signInWithGooglePopup(
         finish({ ok: false, code, error: message });
       });
   });
+}
+
+export async function signInWithGoogleRedirect(): Promise<{ ok: true } | { ok: false; error: string; code?: string }> {
+  const auth = getFirebaseClientAuth();
+  if (!auth) {
+    return {
+      ok: false,
+      code: 'firebase_unconfigured',
+      error: 'Firebase Authentication is not configured.',
+    };
+  }
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    await signInWithRedirect(auth, provider);
+    return { ok: true };
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    const message =
+      err instanceof Error && err.message ? err.message : 'Google redirect sign-in failed.';
+    return { ok: false, code, error: message };
+  }
 }
 
 export async function signOutFirebaseClient(): Promise<void> {

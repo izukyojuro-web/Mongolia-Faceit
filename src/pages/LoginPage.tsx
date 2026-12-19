@@ -12,7 +12,12 @@ import {
 import { ASSETS, AVATAR_PRESETS } from '../data/gameAssets';
 import { usePlatform } from '../context/PlatformContext';
 import { processAvatarFile } from '../lib/avatarUpload';
-import { isFirebaseAuthEnabled, signInWithGooglePopup } from '../lib/firebaseAuth';
+import { buildApiUrl } from '../lib/apiBase';
+import {
+  isFirebaseAuthEnabled,
+  signInWithGooglePopup,
+  signInWithGoogleRedirect,
+} from '../lib/firebaseAuth';
 import { AvatarDisplay, SafeImage } from '../components/AvatarDisplay';
 import { BrandLogo } from '../components/BrandLogo';
 import { ErrorBanner } from '../components/StateViews';
@@ -174,7 +179,7 @@ export const LoginPage: React.FC = () => {
 
   const loadGoogleStatus = async () => {
     try {
-      const res = await fetch('/api/auth/google/status');
+      const res = await fetch(buildApiUrl('/api/auth/google/status'));
       if (res.ok) {
         const data = (await res.json()) as GoogleOAuthStatus;
         setGoogleStatus(data);
@@ -303,7 +308,7 @@ export const LoginPage: React.FC = () => {
     if (isTopLevelWindow) {
       setGoogleLoading(true);
       try {
-        const res = await fetch('/api/auth/google/url?flow=redirect');
+        const res = await fetch(buildApiUrl('/api/auth/google/url?flow=redirect'));
         const data = (await res.json()) as { ok?: boolean; url?: string; error?: string };
         if (!res.ok || !data.ok || !data.url) {
           setGoogleLoading(false);
@@ -344,7 +349,7 @@ export const LoginPage: React.FC = () => {
     setGoogleLoading(true);
     clearPopupTimers();
     try {
-      const res = await fetch('/api/auth/google/url?flow=popup');
+      const res = await fetch(buildApiUrl('/api/auth/google/url?flow=popup'));
       const data = (await res.json()) as {
         ok?: boolean;
         url?: string;
@@ -369,7 +374,7 @@ export const LoginPage: React.FC = () => {
         if (!data.pollToken || oauthHandledRef.current) return false;
         try {
           const pollRes = await fetch(
-            `/api/auth/google/poll?pollToken=${encodeURIComponent(data.pollToken)}`
+            buildApiUrl(`/api/auth/google/poll?pollToken=${encodeURIComponent(data.pollToken)}`)
           );
           if (!pollRes.ok) return false;
           const pollData = (await pollRes.json()) as {
@@ -471,6 +476,31 @@ export const LoginPage: React.FC = () => {
       const code = popupResult.code ?? '';
       const isUserCancel =
         code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request';
+
+      const isTopLevelWindow = (() => {
+        try {
+          return window.self === window.top;
+        } catch {
+          return false;
+        }
+      })();
+
+      if (code === 'auth/unauthorized-domain') {
+        const host = window.location.hostname;
+        setError(
+          isMn
+            ? `Энэ домайн (${host}) Firebase Auth дээр зөвшөөрөгдөөгүй байна. Firebase Console -> Authentication -> Settings -> Authorized domains хэсэгт "${host}" хаягийг нэмнэ үү.`
+            : popupResult.error
+        );
+        return;
+      }
+
+      if (code === 'auth/popup-blocked' && isTopLevelWindow) {
+        const redirectRes = await signInWithGoogleRedirect();
+        if (redirectRes.ok) {
+          return;
+        }
+      }
 
       if (!isUserCancel && googleStatus?.directGoogleConfigured) {
         setPreferDirectGoogle(true);
