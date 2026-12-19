@@ -2913,16 +2913,91 @@ async function createExpressApp(): Promise<Express> {
     res.json({ user: sanitizePlayer(user, true) });
   });
 
-  // GOOGLE AUTH HELPERS + ROUTES
-  const oauthOneTimeCodes = new Map<string, { userId: string; expiresAt: number }>();
-  const oauthPendingStates = new Map<
-    string,
-    { codeVerifier: string; flow: 'popup' | 'redirect'; pollToken: string; expiresAt: number }
-  >();
-  const oauthCompletedByPollToken = new Map<
-    string,
-    { oneTimeCode?: string; error?: string; expiresAt: number }
-  >();
+  // GOOGLE OAUTH 2.0 + PKCE HELPERS + ROUTES
+  const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+  const OAUTH_POLL_TTL_MS = 2 * 60 * 1000;
+  const OAUTH_CODE_TTL_MS = 2 * 60 * 1000;
+  const OAUTH_MAX_ENTRIES = 1000;
+  const OAUTH_NONCE_COOKIE = 'oauth_state_nonce';
+
+  const oauthGlobal = globalThis as typeof globalThis & {
+    __mfOauthOneTimeCodes?: Map<string, { userId: string; expiresAt: number }>;
+    __mfOauthPendingStates?: Map<
+      string,
+      {
+        nonceHash: string;
+        codeVerifier: string;
+        flow: 'popup' | 'redirect';
+        pollToken: string;
+        returnOrigin: string;
+        expiresAt: number;
+      }
+    >;
+    __mfOauthCompletedByPollToken?: Map<
+      string,
+      { oneTimeCode?: string; error?: string; expiresAt: number }
+    >;
+  };
+
+  const oauthOneTimeCodes = (oauthGlobal.__mfOauthOneTimeCodes ??= new Map());
+  const oauthPendingStates = (oauthGlobal.__mfOauthPendingStates ??= new Map());
+  const oauthCompletedByPollToken = (oauthGlobal.__mfOauthCompletedByPollToken ??= new Map());
+
+  const pruneBoundedMap = <T extends { expiresAt: number }>(map: Map<string, T>) => {
+    const now = Date.now();
+    for (const [k, v] of map.entries()) {
+      if (now > v.expiresAt) map.delete(k);
+    }
+    while (map.size >= OAUTH_MAX_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (!oldest) break;
+      map.delete(oldest);
+    }
+  };
+
+  const sha256Hex = (val: string): string =>
+    crypto.createHash('sha256').update(val, 'utf8').digest('hex');
+
+  const isSecureOAuthRequest = (req: Request): boolean => {
+    const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+    return req.secure || proto === 'https';
+  };
+
+  const setOAuthNonceCookie = (req: Request, res: Response, nonce: string): void => {
+    if (isSecureOAuthRequest(req)) {
+      res.cookie(OAUTH_NONCE_COOKIE, nonce, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        maxAge: OAUTH_STATE_TTL_MS,
+        path: '/auth/callback',
+      });
+    } else {
+      res.cookie(OAUTH_NONCE_COOKIE, nonce, {
+        httpOnly: true,
+        sameSite: 'lax',
+        maxAge: OAUTH_STATE_TTL_MS,
+        path: '/auth/callback',
+      });
+    }
+  };
+
+  const clearOAuthNonceCookie = (req: Request, res: Response): void => {
+    if (isSecureOAuthRequest(req)) {
+      res.clearCookie(OAUTH_NONCE_COOKIE, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        path: '/auth/callback',
+      });
+    } else {
+      res.clearCookie(OAUTH_NONCE_COOKIE, {
+        httpOnly: true,
+        sameSite: 'lax',
+        path: '/auth/callback',
+      });
+    }
+  };
 
   function syncLocalDotEnv(): void {
     const envFile = path.resolve(process.cwd(), '.env');
@@ -3031,65 +3106,61 @@ async function createExpressApp(): Promise<Express> {
     };
   }
 
-  function createOAuthStateWithPkce(flow: 'popup' | 'redirect' = 'popup'): {
+  function createOAuthStateWithPkce(
+    flow: 'popup' | 'redirect' = 'popup',
+    returnOrigin: string = ''
+  ): {
     state: string;
+    nonce: string;
     codeChallenge: string;
     pollToken: string;
   } {
+    pruneBoundedMap(oauthPendingStates);
+    pruneBoundedMap(oauthCompletedByPollToken);
     const now = Date.now();
-    for (const [key, entry] of oauthPendingStates.entries()) {
-      if (now > entry.expiresAt) oauthPendingStates.delete(key);
-    }
-    for (const [key, entry] of oauthCompletedByPollToken.entries()) {
-      if (now > entry.expiresAt) oauthCompletedByPollToken.delete(key);
-    }
-    const nonce = crypto.randomBytes(16).toString('hex');
+    const nonce = crypto.randomBytes(32).toString('hex');
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const pollToken = crypto.randomBytes(24).toString('hex');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-    const payload = Buffer.from(
-      JSON.stringify({
-        nonce,
-        exp: now + 5 * 60 * 1000,
-      })
-    ).toString('base64url');
-    const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
-    const state = `${payload}.${sig}`;
+    const state = crypto.randomBytes(32).toString('hex');
     oauthPendingStates.set(state, {
+      nonceHash: sha256Hex(nonce),
       codeVerifier,
       flow,
       pollToken,
-      expiresAt: now + 5 * 60 * 1000,
+      returnOrigin,
+      expiresAt: now + OAUTH_STATE_TTL_MS,
     });
-    return { state, codeChallenge, pollToken };
+    return { state, nonce, codeChallenge, pollToken };
   }
 
   function consumeOAuthState(
-    state: string | undefined
-  ): { codeVerifier: string; flow: 'popup' | 'redirect'; pollToken: string } | null {
+    state: string | undefined,
+    cookieNonce: string | undefined
+  ): {
+    codeVerifier: string;
+    flow: 'popup' | 'redirect';
+    pollToken: string;
+    returnOrigin: string;
+  } | null {
     if (!state || typeof state !== 'string') return null;
-    const parts = state.split('.');
-    if (parts.length !== 2) return null;
-    const [payload, sig] = parts;
-    const expectedSig = crypto
-      .createHmac('sha256', SESSION_SECRET)
-      .update(payload)
-      .digest('base64url');
-    const bufA = Buffer.from(sig);
-    const bufB = Buffer.from(expectedSig);
-    if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) return null;
-    try {
-      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-        exp?: number;
-      };
-      if (!parsed.exp || Date.now() > parsed.exp) return null;
-    } catch {
-      return null;
-    }
     const entry = oauthPendingStates.get(state);
     oauthPendingStates.delete(state);
     if (!entry || Date.now() > entry.expiresAt) return null;
-    return { codeVerifier: entry.codeVerifier, flow: entry.flow, pollToken: entry.pollToken };
+
+    if (!cookieNonce || typeof cookieNonce !== 'string') return null;
+    const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
+    const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      return null;
+    }
+
+    return {
+      codeVerifier: entry.codeVerifier,
+      flow: entry.flow,
+      pollToken: entry.pollToken,
+      returnOrigin: entry.returnOrigin,
+    };
   }
 
   function upsertOAuthPlayer(
@@ -3186,8 +3257,9 @@ async function createExpressApp(): Promise<Express> {
   }
 
   function issueOneTimeOAuthCode(userId: string): string {
+    pruneBoundedMap(oauthOneTimeCodes);
     const code = crypto.randomBytes(32).toString('hex');
-    oauthOneTimeCodes.set(code, { userId, expiresAt: Date.now() + 60_000 });
+    oauthOneTimeCodes.set(code, { userId, expiresAt: Date.now() + OAUTH_CODE_TTL_MS });
     return code;
   }
 
@@ -3247,14 +3319,13 @@ async function createExpressApp(): Promise<Express> {
   });
 
   app.get('/api/auth/google/status', (req, res) => {
-    const firebaseConfigured = Boolean(getFirebaseAuthVerifier());
     const google = getGoogleOAuthConfig(req);
 
     res.json({
-      firebaseConfigured,
+      firebaseConfigured: false,
       directGoogleConfigured: google.configured,
-      ready: firebaseConfigured || google.configured,
-      mode: firebaseConfigured ? 'firebase' : google.configured ? 'direct' : 'unconfigured',
+      ready: google.configured,
+      mode: google.configured ? 'direct' : 'unconfigured',
       directCallbackUrl: google.redirectUri,
     });
   });
@@ -3262,9 +3333,25 @@ async function createExpressApp(): Promise<Express> {
   app.get('/api/auth/google/url', (req, res) => {
     const google = getGoogleOAuthConfig(req);
     const flow = req.query.flow === 'redirect' ? 'redirect' : 'popup';
+    const rawReturnTo = typeof req.query.returnTo === 'string' ? req.query.returnTo.trim() : '';
+    let returnOrigin = '';
+    if (rawReturnTo) {
+      try {
+        const parsed = new URL(rawReturnTo);
+        if (isAllowedOrigin(parsed.origin) || parsed.origin === getPublicAppUrl(req)) {
+          returnOrigin = parsed.origin;
+        }
+      } catch {
+        // Ignore invalid returnTo
+      }
+    }
 
     if (google.configured) {
-      const { state, codeChallenge, pollToken } = createOAuthStateWithPkce(flow);
+      const { state, nonce, codeChallenge, pollToken } = createOAuthStateWithPkce(
+        flow,
+        returnOrigin
+      );
+      setOAuthNonceCookie(req, res, nonce);
       const params = new URLSearchParams({
         client_id: google.clientId,
         redirect_uri: google.redirectUri,
@@ -3280,6 +3367,7 @@ async function createExpressApp(): Promise<Express> {
         mode: 'direct',
         flow,
         pollToken,
+        redirectUri: google.redirectUri,
         url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
       });
       return;
@@ -3289,7 +3377,7 @@ async function createExpressApp(): Promise<Express> {
       ok: false,
       code: 'not_configured',
       error:
-        'Direct Google OAuth is not configured on the server. Use Firebase Google Sign-In or set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.',
+        'Google OAuth 2.0 is not configured on the server. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.',
       directCallbackUrl: google.redirectUri,
     });
   });
@@ -3321,27 +3409,39 @@ async function createExpressApp(): Promise<Express> {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     const oauthErr = typeof req.query.error === 'string' ? req.query.error : '';
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieNonce = cookies[OAUTH_NONCE_COOKIE];
 
-    const consumed = consumeOAuthState(state);
+    const consumed = consumeOAuthState(state, cookieNonce);
+    clearOAuthNonceCookie(req, res);
+
     const flow = consumed?.flow ?? 'popup';
     const pollToken = consumed?.pollToken ?? '';
+    const returnOrigin = consumed?.returnOrigin ?? '';
 
     const completeWithError = (errTag: string) => {
       if (pollToken) {
+        pruneBoundedMap(oauthCompletedByPollToken);
         oauthCompletedByPollToken.set(pollToken, {
           error: errTag,
-          expiresAt: Date.now() + 120_000,
+          expiresAt: Date.now() + OAUTH_POLL_TTL_MS,
         });
       }
       if (flow === 'redirect') {
-        res.redirect(`/?auth_err=${encodeURIComponent(errTag)}`);
+        const base = returnOrigin || '';
+        res.redirect(`${base}/?auth_err=${encodeURIComponent(errTag)}`);
       } else {
-        res.redirect(`/auth/popup-complete?provider=google&err=${encodeURIComponent(errTag)}`);
+        const originParam = returnOrigin ? `&origin=${encodeURIComponent(returnOrigin)}` : '';
+        res.redirect(`/auth/popup-complete?provider=google&err=${encodeURIComponent(errTag)}${originParam}`);
       }
     };
 
-    if (oauthErr || !code || !consumed) {
+    if (oauthErr) {
       completeWithError('oauth_denied');
+      return;
+    }
+    if (!code || !consumed) {
+      completeWithError(!cookieNonce ? 'csrf_cookie_missing' : 'oauth_state_invalid');
       return;
     }
 
@@ -3355,6 +3455,7 @@ async function createExpressApp(): Promise<Express> {
       const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        signal: AbortSignal.timeout(15_000),
         body: new URLSearchParams({
           code,
           client_id: google.clientId,
@@ -3374,6 +3475,7 @@ async function createExpressApp(): Promise<Express> {
         } catch {
           // Ignore non-JSON error bodies
         }
+        console.error(`[oauth/callback] Google token exchange failed: ${errTag} (redirect_uri=${google.redirectUri})`);
         completeWithError(errTag);
         return;
       }
@@ -3385,6 +3487,7 @@ async function createExpressApp(): Promise<Express> {
 
       const profileRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
         headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        signal: AbortSignal.timeout(15_000),
       });
       if (!profileRes.ok) {
         completeWithError('userinfo_failed');
@@ -3409,43 +3512,69 @@ async function createExpressApp(): Promise<Express> {
 
       const oneTimeCode = issueOneTimeOAuthCode(player.id);
       if (pollToken) {
+        pruneBoundedMap(oauthCompletedByPollToken);
         oauthCompletedByPollToken.set(pollToken, {
           oneTimeCode,
-          expiresAt: Date.now() + 120_000,
+          expiresAt: Date.now() + OAUTH_POLL_TTL_MS,
         });
       }
 
       if (flow === 'redirect') {
         const sessionToken = signSessionToken(player);
         setSessionCookie(req, res, sessionToken);
-        res.redirect(`/?oc=${encodeURIComponent(oneTimeCode)}`);
+        const base = returnOrigin || '';
+        res.redirect(`${base}/?oc=${encodeURIComponent(oneTimeCode)}`);
       } else {
-        res.redirect(`/auth/popup-complete?oc=${encodeURIComponent(oneTimeCode)}`);
+        const originParam = returnOrigin ? `&origin=${encodeURIComponent(returnOrigin)}` : '';
+        res.redirect(`/auth/popup-complete?oc=${encodeURIComponent(oneTimeCode)}${originParam}`);
       }
-    } catch {
+    } catch (err) {
+      console.error('[oauth/callback] unexpected error:', err instanceof Error ? err.message : err);
       completeWithError('server_error');
     }
   });
 
-  app.get(['/auth/popup-complete', '/auth/popup-complete/'], (_req, res) => {
+  app.get(['/auth/popup-complete', '/auth/popup-complete/'], (req, res) => {
+    const oc = typeof req.query.oc === 'string' ? req.query.oc : '';
+    const err = typeof req.query.err === 'string' ? req.query.err : '';
+    const provider = typeof req.query.provider === 'string' ? req.query.provider : 'google';
+    const rawOrigin = typeof req.query.origin === 'string' ? req.query.origin.trim() : '';
+    let targetOrigin = '';
+    if (rawOrigin) {
+      try {
+        const parsed = new URL(rawOrigin);
+        if (isAllowedOrigin(parsed.origin) || parsed.origin === getPublicAppUrl(req)) {
+          targetOrigin = parsed.origin;
+        }
+      } catch {
+        // Ignore invalid origin
+      }
+    }
+
+    const payload = oc
+      ? { type: 'OAUTH_AUTH_SUCCESS', oneTimeCode: oc, provider }
+      : { type: 'OAUTH_AUTH_ERROR', error: err || 'Authentication failed.', provider };
+    const safePayloadJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+    const safeTargetOriginJson = JSON.stringify(targetOrigin).replace(/</g, '\\u003c');
+    const msgText = oc ? 'Google нэвтрэлт амжилттай.' : 'Google нэвтрэлт амжилтгүй боллоо.';
+    const subText = oc
+      ? 'Signed in. You may close this window and return to MONGOL FACEIT.'
+      : 'Authentication failed. You may close this window.';
+
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(`<!doctype html>
 <html>
   <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MONGOL FACEIT Auth</title></head>
-  <body style="background:#090909;color:#e4e4e7;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;text-align:center;">
+  <body style="background:#09090b;color:#e4e4e7;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;text-align:center;">
     <div>
-      <p id="msg" style="font-size:15px;font-weight:600;margin:0 0 8px;">Completing Sign-In...</p>
-      <p id="sub" style="font-size:12px;color:#a1a1aa;margin:0;"></p>
+      <p style="font-size:15px;font-weight:600;margin:0 0 8px;">${msgText}</p>
+      <p style="font-size:12px;color:#a1a1aa;margin:0;">${subText}</p>
     </div>
     <script>
       (function () {
-        var params = new URLSearchParams(window.location.search);
-        var oc = params.get('oc');
-        var err = params.get('err');
-        var provider = params.get('provider') || 'google';
-        var payload = oc
-          ? { type: 'OAUTH_AUTH_SUCCESS', oneTimeCode: oc, provider: provider }
-          : { type: 'OAUTH_AUTH_ERROR', error: err || 'Authentication failed.', provider: provider };
+        var payload = ${safePayloadJson};
+        var explicitOrigin = ${safeTargetOriginJson};
+        var targetOrigin = explicitOrigin || window.location.origin;
         try {
           if (typeof BroadcastChannel !== 'undefined') {
             var bc = new BroadcastChannel('mf_oauth_channel');
@@ -3455,16 +3584,10 @@ async function createExpressApp(): Promise<Express> {
         } catch (e) {}
         if (window.opener) {
           try {
-            window.opener.postMessage(payload, '*');
+            window.opener.postMessage(payload, targetOrigin);
           } catch (e) {}
           try { window.close(); } catch (e) {}
         }
-        document.getElementById('msg').textContent = oc
-          ? 'Google нэвтрэлт амжилттай.'
-          : 'Google нэвтрэлт амжилтгүй боллоо.';
-        document.getElementById('sub').textContent = oc
-          ? 'Signed in. You may close this window and return to MONGOL FACEIT.'
-          : 'Authentication failed. You may close this window.';
       })();
     </script>
   </body>

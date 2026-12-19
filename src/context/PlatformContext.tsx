@@ -1,7 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Language } from '../i18n/translations';
 import { buildApiUrl, buildWsUrl, isCrossOriginApi } from '../lib/apiBase';
-import { consumeFirebaseRedirectResult, signOutFirebaseClient } from '../lib/firebaseAuth';
 import {
   ensureAudioUnlockListeners,
   isSoundEnabled,
@@ -953,7 +952,6 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const signOut = async () => {
     await apiFetch('/api/auth/logout', { method: 'POST' });
-    void signOutFirebaseClient();
     tokenRef.current = null;
     setCurrentUser(null);
     setActiveMatchId(null);
@@ -1078,45 +1076,28 @@ export const PlatformProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const params = new URLSearchParams(window.location.search);
     const oc = params.get('oc');
     const authErr = params.get('auth_err');
-    if (oc || authErr) {
-      params.delete('oc');
-      params.delete('auth_err');
-      const nextSearch = params.toString();
-      const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
-      window.history.replaceState({}, '', cleanUrl);
+    if (!oc && !authErr) return;
 
-      if (oc) {
-        void completeOAuthExchange(oc).then((res) => {
-          if (res.ok) {
-            setActivePageState('play');
-          } else {
-            setAuthRedirectError(res.error ?? 'Google sign-in failed.');
-            setActivePageState('login');
-          }
-        });
-      } else if (authErr) {
-        setAuthRedirectError(authErr);
-        setActivePageState('login');
-      }
-      return;
+    params.delete('oc');
+    params.delete('auth_err');
+    const nextSearch = params.toString();
+    const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanUrl);
+
+    if (oc) {
+      void completeOAuthExchange(oc).then((res) => {
+        if (res.ok) {
+          setActivePageState('play');
+        } else {
+          setAuthRedirectError(res.error ?? 'Google OAuth 2.0 sign-in failed.');
+          setActivePageState('login');
+        }
+      });
+    } else if (authErr) {
+      setAuthRedirectError(authErr);
+      setActivePageState('login');
     }
-
-    void consumeFirebaseRedirectResult().then((redirectRes) => {
-      if (redirectRes.ok === true) {
-        void signInWithFirebaseGoogle(redirectRes.idToken).then((sessionRes) => {
-          if (sessionRes.ok) {
-            setActivePageState('play');
-          } else if (sessionRes.error) {
-            setAuthRedirectError(sessionRes.error);
-            setActivePageState('login');
-          }
-        });
-      } else if (redirectRes.error) {
-        setAuthRedirectError(redirectRes.error);
-        setActivePageState('login');
-      }
-    });
-  }, [completeOAuthExchange, signInWithFirebaseGoogle]);
+  }, [completeOAuthExchange]);
 
   const claimAdminRole = async (passcode: string): Promise<ActionResult> => {
     const res = await apiFetch('/api/auth/claim-admin', {

@@ -12,12 +12,7 @@ import {
 import { ASSETS, AVATAR_PRESETS } from '../data/gameAssets';
 import { usePlatform } from '../context/PlatformContext';
 import { processAvatarFile } from '../lib/avatarUpload';
-import { buildApiUrl } from '../lib/apiBase';
-import {
-  isFirebaseAuthEnabled,
-  signInWithGooglePopup,
-  signInWithGoogleRedirect,
-} from '../lib/firebaseAuth';
+import { buildApiUrl, getApiBaseUrl } from '../lib/apiBase';
 import { AvatarDisplay, SafeImage } from '../components/AvatarDisplay';
 import { BrandLogo } from '../components/BrandLogo';
 import { ErrorBanner } from '../components/StateViews';
@@ -27,6 +22,7 @@ interface GoogleOAuthStatus {
   directGoogleConfigured: boolean;
   ready: boolean;
   mode?: 'firebase' | 'direct' | 'unconfigured';
+  directCallbackUrl?: string;
 }
 
 export const LoginPage: React.FC = () => {
@@ -40,7 +36,6 @@ export const LoginPage: React.FC = () => {
     signOut,
     updateProfile,
     completeOAuthExchange,
-    signInWithFirebaseGoogle,
     setActivePage,
   } = usePlatform();
 
@@ -59,12 +54,10 @@ export const LoginPage: React.FC = () => {
 
   const [googleStatus, setGoogleStatus] = useState<GoogleOAuthStatus | null>(null);
   const [googleLoading, setGoogleLoading] = useState(false);
-  const [preferDirectGoogle, setPreferDirectGoogle] = useState(false);
-  const [showDirectGoogleRetry, setShowDirectGoogleRetry] = useState(false);
   const popupWatchRef = useRef<number | null>(null);
   const pollIntervalRef = useRef<number | null>(null);
   const popupTimeoutRef = useRef<number | null>(null);
-  const firebaseAbortRef = useRef<AbortController | null>(null);
+  const popupRef = useRef<Window | null>(null);
   const oauthHandledRef = useRef(false);
 
   const authCallbacksRef = useRef({
@@ -79,7 +72,7 @@ export const LoginPage: React.FC = () => {
   };
 
   const formatOAuthError = (rawErr: string, mn: boolean): string => {
-    const cbHint = `${window.location.origin}/auth/callback`;
+    const cbHint = googleStatus?.directCallbackUrl || `${window.location.origin}/auth/callback`;
     if (rawErr === 'email_unverified') {
       return mn
         ? 'Google бүртгэлийн имэйл баталгаажаагүй байна. Имэйлээ баталгаажуулаад дахин оролдоно уу.'
@@ -88,6 +81,16 @@ export const LoginPage: React.FC = () => {
     if (rawErr === 'oauth_denied') {
       return mn ? 'Google нэвтрэлт цуцлагдлаа.' : 'Google authorization was cancelled.';
     }
+    if (rawErr === 'csrf_cookie_missing') {
+      return mn
+        ? 'Хөтөч аюулгүй байдлын cookie хаасан байна (эсвэл Incognito/ITP). Гуравдагч талын cookie зөвшөөрөөд дахин оролдоно уу.'
+        : 'OAuth security cookie was missing. Please allow cookies (or try outside Incognito) and retry.';
+    }
+    if (rawErr === 'oauth_state_invalid') {
+      return mn
+        ? 'Нэвтрэх хүсэлтийн хугацаа дууссан эсвэл хүчингүй байна. Дахин оролдоно уу.'
+        : 'OAuth session expired or invalid state. Please try signing in again.';
+    }
     if (rawErr === 'account_banned') {
       return mn
         ? 'Таны бүртгэл модератороор түр хаагдсан байна.'
@@ -95,17 +98,17 @@ export const LoginPage: React.FC = () => {
     }
     if (rawErr.startsWith('token_exchange')) {
       return mn
-        ? `Google OAuth баталгаажуулалт амжилтгүй (${rawErr}). Redirect URI дээр "${cbHint}" хаяг бүртгэгдсэн эсэхийг шалгана уу.`
-        : `Google token exchange failed (${rawErr}). Verify "${cbHint}" is saved in your Google OAuth Redirect URIs.`;
+        ? `Google OAuth 2.0 баталгаажуулалт амжилтгүй (${rawErr}). Google Cloud Console → Authorized redirect URIs дээр "${cbHint}" хаяг бүртгэгдсэн эсэхийг шалгана уу.`
+        : `Google OAuth 2.0 token exchange failed (${rawErr}). Verify "${cbHint}" is registered in Google Cloud Console Authorized redirect URIs.`;
     }
     if (rawErr === 'missing_config') {
       return mn
-        ? 'Google OAuth тохиргоо дутуу байна.'
-        : 'Google OAuth configuration is missing on the server.';
+        ? 'GOOGLE_CLIENT_ID эсвэл GOOGLE_CLIENT_SECRET сервер дээр тохируулагдаагүй байна.'
+        : 'GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET is not configured on the server.';
     }
     return (
       rawErr ||
-      (mn ? 'Google нэвтрэлт амжилтгүй боллоо.' : 'Google authentication did not complete.')
+      (mn ? 'Google OAuth 2.0 нэвтрэлт амжилтгүй боллоо.' : 'Google OAuth 2.0 sign-in did not complete.')
     );
   };
 
@@ -126,20 +129,20 @@ export const LoginPage: React.FC = () => {
 
   const cancelGoogleSignIn = () => {
     clearPopupTimers();
-    if (firebaseAbortRef.current) {
-      firebaseAbortRef.current.abort();
-      firebaseAbortRef.current = null;
+    if (popupRef.current && !popupRef.current.closed) {
+      try {
+        popupRef.current.close();
+      } catch {
+        // Ignore cross-origin close restrictions
+      }
     }
+    popupRef.current = null;
     setGoogleLoading(false);
-    if (googleStatus?.directGoogleConfigured) {
-      setShowDirectGoogleRetry(true);
-    }
   };
 
   useEffect(() => {
     return () => {
       clearPopupTimers();
-      firebaseAbortRef.current?.abort();
     };
   }, []);
 
@@ -214,9 +217,8 @@ export const LoginPage: React.FC = () => {
               (mn ? 'Google нэвтрэлт амжилтгүй боллоо.' : 'Failed to complete Google sign-in.')
           );
         } else {
-          setShowDirectGoogleRetry(false);
           setSuccessMsg(
-            mn ? 'Google бүртгэлээр амжилттай нэвтэрлээ.' : 'Signed in with Google.'
+            mn ? 'Google OAuth 2.0-оор амжилттай нэвтэрлээ.' : 'Signed in with Google OAuth 2.0.'
           );
           navigateTo('play');
         }
@@ -244,16 +246,21 @@ export const LoginPage: React.FC = () => {
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      const origin = event.origin;
-      const trustedOrigins = new Set([
-        window.location.origin,
-        'https://ais-dev-lpo6xje3bz75uqjq43r3c2-452745344105.asia-northeast1.run.app',
-        'https://ais-pre-lpo6xje3bz75uqjq43r3c2-452745344105.asia-northeast1.run.app',
-      ]);
-      const isLocalOrigin =
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('http://127.0.0.1:');
-      if (!trustedOrigins.has(origin) && !isLocalOrigin) {
+      const apiBase = getApiBaseUrl();
+      let apiOrigin = '';
+      if (apiBase) {
+        try {
+          apiOrigin = new URL(apiBase).origin;
+        } catch {
+          apiOrigin = '';
+        }
+      }
+      const isTrustedOrigin =
+        event.origin === window.location.origin || (Boolean(apiOrigin) && event.origin === apiOrigin);
+      if (!isTrustedOrigin) {
+        return;
+      }
+      if (popupRef.current && event.source && event.source !== popupRef.current) {
         return;
       }
 
@@ -290,12 +297,12 @@ export const LoginPage: React.FC = () => {
     };
   }, []);
 
-  const launchDirectGooglePopup = async () => {
+  const launchDirectGoogleOAuth = async () => {
     setError(null);
     setSuccessMsg(null);
-    setShowDirectGoogleRetry(false);
     oauthHandledRef.current = false;
 
+    const returnTo = encodeURIComponent(window.location.origin);
     const isTopLevelWindow = (() => {
       try {
         return window.self === window.top;
@@ -304,18 +311,26 @@ export const LoginPage: React.FC = () => {
       }
     })();
 
-    // Outside iframe (mobile Safari / standalone tab): direct full-page redirect works reliably
+    // Top-level browser tab (Vercel / Render / Mobile Safari): full-page OAuth 2.0 + PKCE redirect
     if (isTopLevelWindow) {
       setGoogleLoading(true);
       try {
-        const res = await fetch(buildApiUrl('/api/auth/google/url?flow=redirect'));
-        const data = (await res.json()) as { ok?: boolean; url?: string; error?: string };
+        const res = await fetch(
+          buildApiUrl(`/api/auth/google/url?flow=redirect&returnTo=${returnTo}`),
+          { credentials: 'include' }
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          url?: string;
+          error?: string;
+        };
         if (!res.ok || !data.ok || !data.url) {
           setGoogleLoading(false);
           setError(
-            isMn
-              ? 'Google нэвтрэлт одоогоор тохируулагдаагүй байна.'
-              : data.error ?? 'Google Sign-In is unavailable.'
+            data.error ??
+              (isMn
+                ? 'Google OAuth 2.0 одоогоор тохируулагдаагүй байна.'
+                : 'Google OAuth 2.0 is unavailable.')
           );
           void loadGoogleStatus();
           return;
@@ -324,20 +339,21 @@ export const LoginPage: React.FC = () => {
       } catch {
         setGoogleLoading(false);
         setError(
-          isMn ? 'Google нэвтрэлт эхлүүлэхэд алдаа гарлаа.' : 'Could not initialize Google Sign-In.'
+          isMn
+            ? 'Google OAuth 2.0 эхлүүлэхэд алдаа гарлаа.'
+            : 'Could not initialize Google OAuth 2.0.'
         );
       }
       return;
     }
 
-    // Inside iframe: open popup synchronously on user gesture
+    // Embedded iframe preview (AI Studio): open popup synchronously on user gesture
     const popup = window.open(
       'about:blank',
       'standoff2_faceit_google_oauth',
       'width=520,height=680'
     );
     if (!popup) {
-      setShowDirectGoogleRetry(true);
       setError(
         isMn
           ? 'Хөтөч popup цонхыг хаалаа. Popup зөвшөөрөөд дахин оролдоно уу.'
@@ -345,12 +361,16 @@ export const LoginPage: React.FC = () => {
       );
       return;
     }
+    popupRef.current = popup;
 
     setGoogleLoading(true);
     clearPopupTimers();
     try {
-      const res = await fetch(buildApiUrl('/api/auth/google/url?flow=popup'));
-      const data = (await res.json()) as {
+      const res = await fetch(
+        buildApiUrl(`/api/auth/google/url?flow=popup&returnTo=${returnTo}`),
+        { credentials: 'include' }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         url?: string;
         pollToken?: string;
@@ -358,11 +378,13 @@ export const LoginPage: React.FC = () => {
       };
       if (!res.ok || !data.ok || !data.url) {
         popup.close();
+        popupRef.current = null;
         setGoogleLoading(false);
         setError(
-          isMn
-            ? 'Google нэвтрэлт одоогоор тохируулагдаагүй байна.'
-            : data.error ?? 'Google Sign-In is unavailable.'
+          data.error ??
+            (isMn
+              ? 'Google OAuth 2.0 одоогоор тохируулагдаагүй байна.'
+              : 'Google OAuth 2.0 is unavailable.')
         );
         void loadGoogleStatus();
         return;
@@ -374,7 +396,8 @@ export const LoginPage: React.FC = () => {
         if (!data.pollToken || oauthHandledRef.current) return false;
         try {
           const pollRes = await fetch(
-            buildApiUrl(`/api/auth/google/poll?pollToken=${encodeURIComponent(data.pollToken)}`)
+            buildApiUrl(`/api/auth/google/poll?pollToken=${encodeURIComponent(data.pollToken)}`),
+            { credentials: 'include' }
           );
           if (!pollRes.ok) return false;
           const pollData = (await pollRes.json()) as {
@@ -408,7 +431,7 @@ export const LoginPage: React.FC = () => {
             window.clearInterval(popupWatchRef.current);
             popupWatchRef.current = null;
           }
-          // One final grace poll after popup closes in case postMessage/COOP severed window.opener
+          popupRef.current = null;
           window.setTimeout(() => {
             void pollOnce().then((resolved) => {
               if (!resolved && !oauthHandledRef.current) {
@@ -424,111 +447,28 @@ export const LoginPage: React.FC = () => {
         if (!oauthHandledRef.current) {
           clearPopupTimers();
           setGoogleLoading(false);
-          setShowDirectGoogleRetry(true);
           setError(
             isMn
-              ? 'Google нэвтрэлт хэт удаан хүлээгдлээ. Дахин оролдоно уу.'
-              : 'Google sign-in timed out. Please try again.'
+              ? 'Google OAuth 2.0 нэвтрэлт хэт удаан хүлээгдлээ. Дахин оролдоно уу.'
+              : 'Google OAuth 2.0 sign-in timed out. Please try again.'
           );
         }
       }, 90_000);
     } catch {
       popup.close();
+      popupRef.current = null;
       clearPopupTimers();
       setGoogleLoading(false);
       setError(
-        isMn ? 'Google нэвтрэлт эхлүүлэхэд алдаа гарлаа.' : 'Could not initialize Google Sign-In.'
+        isMn
+          ? 'Google OAuth 2.0 эхлүүлэхэд алдаа гарлаа.'
+          : 'Could not initialize Google OAuth 2.0.'
       );
     }
   };
 
   const handleGoogleSignIn = async () => {
-    if (preferDirectGoogle || !isFirebaseAuthEnabled()) {
-      await launchDirectGooglePopup();
-      return;
-    }
-
-    setError(null);
-    setSuccessMsg(null);
-    setShowDirectGoogleRetry(false);
-    firebaseAbortRef.current?.abort();
-    const controller = new AbortController();
-    firebaseAbortRef.current = controller;
-    setGoogleLoading(true);
-    try {
-      const popupResult = await signInWithGooglePopup(controller.signal, 25_000);
-      if (popupResult.ok === true) {
-        const sessionRes = await signInWithFirebaseGoogle(popupResult.idToken);
-        if (!sessionRes.ok) {
-          setError(
-            sessionRes.error ??
-              (isMn ? 'Google нэвтрэлт баталгаажуулалт амжилтгүй.' : 'Google sign-in failed.')
-          );
-          return;
-        }
-        setSuccessMsg(
-          isMn ? 'Google бүртгэлээр амжилттай нэвтэрлээ.' : 'Signed in with Google.'
-        );
-        setActivePage('play');
-        return;
-      }
-
-      const code = popupResult.code ?? '';
-      const isUserCancel =
-        code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request';
-
-      const isTopLevelWindow = (() => {
-        try {
-          return window.self === window.top;
-        } catch {
-          return false;
-        }
-      })();
-
-      if (code === 'auth/unauthorized-domain') {
-        const host = window.location.hostname;
-        setError(
-          isMn
-            ? `Энэ домайн (${host}) Firebase Auth дээр зөвшөөрөгдөөгүй байна. Firebase Console -> Authentication -> Settings -> Authorized domains хэсэгт "${host}" хаягийг нэмнэ үү.`
-            : popupResult.error
-        );
-        return;
-      }
-
-      if (code === 'auth/popup-blocked' && isTopLevelWindow) {
-        const redirectRes = await signInWithGoogleRedirect();
-        if (redirectRes.ok) {
-          return;
-        }
-      }
-
-      if (!isUserCancel && googleStatus?.directGoogleConfigured) {
-        setPreferDirectGoogle(true);
-        setShowDirectGoogleRetry(true);
-        setError(
-          isMn
-            ? 'Google нэвтрэх цонх хариу өгөхгүй байгаа тул доорх "Шууд Google-ээр нэвтрэх" товчийг дарж үргэлжлүүлнэ үү.'
-            : 'Firebase popup did not complete on this browser. Click below to continue with Direct Google OAuth.'
-        );
-      } else {
-        setError(
-          code === 'auth/popup-timeout'
-            ? isMn
-              ? 'Google нэвтрэх цонх удаан хүлээгдлээ. Дахин оролдоно уу.'
-              : 'Google sign-in popup timed out. Please try again.'
-            : popupResult.error
-        );
-      }
-    } catch {
-      setError(
-        isMn ? 'Google нэвтрэлт эхлүүлэхэд алдаа гарлаа.' : 'Could not initialize Google Sign-In.'
-      );
-    } finally {
-      if (firebaseAbortRef.current === controller) {
-        firebaseAbortRef.current = null;
-      }
-      setGoogleLoading(false);
-    }
+    await launchDirectGoogleOAuth();
   };
 
   const handleSettingsSubmit = async (e: React.FormEvent) => {
@@ -592,35 +532,8 @@ export const LoginPage: React.FC = () => {
       {error && (
         <ErrorBanner
           message={error}
-          onDismiss={() => {
-            setError(null);
-            setShowDirectGoogleRetry(false);
-          }}
+          onDismiss={() => setError(null)}
         />
-      )}
-
-      {showDirectGoogleRetry && (
-        <div className="surface-panel flex flex-wrap items-center justify-between gap-3 p-3.5 border-[#ff5500]/45">
-          <span className="text-xs text-[#cbd5e1]">
-            {isMn
-              ? 'Шууд Google OAuth цонхоор нэвтрэх боломжтой:'
-              : 'Direct Google OAuth sign-in is available:'}
-          </span>
-          <button
-            type="button"
-            disabled={googleLoading}
-            onClick={() => void launchDirectGooglePopup()}
-            className="cta-primary px-3.5 py-2 rounded-lg bg-[#ff5500] hover:bg-[#ff6a1f] disabled:opacity-50 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
-          >
-            {googleLoading
-              ? isMn
-                ? 'Холбогдож байна...'
-                : 'Connecting...'
-              : isMn
-              ? 'Google OAuth цонх нээх'
-              : 'Continue with Direct Google'}
-          </button>
-        </div>
       )}
 
       {successMsg && (
@@ -688,12 +601,12 @@ export const LoginPage: React.FC = () => {
               <div className="surface-sunken p-5 sm:p-6 space-y-5">
                 <div className="space-y-2">
                   <div className="text-xs font-bold uppercase tracking-[0.18em] text-[#94a3b8]">
-                    {isMn ? 'GOOGLE-ЭЭР НЭВТРЭХ' : 'SIGN IN WITH GOOGLE'}
+                    {isMn ? 'GOOGLE OAUTH 2.0 НЭВТРЭЛТ' : 'GOOGLE OAUTH 2.0 SIGN IN'}
                   </div>
                   <p className="text-sm text-[#cbd5e1] leading-relaxed">
                     {isMn
-                      ? 'Таны MONGOL FACEIT бүртгэл Google имэйлтэй тань шууд холбогддог. Тусдаа нууц үг эсвэл бүртгэл үүсгэх шаардлагагүй.'
-                      : 'Your MONGOL FACEIT account connects directly to your Google profile. No separate password or extra registration required.'}
+                      ? 'Таны MONGOL FACEIT бүртгэл Google OAuth 2.0 + PKCE стандартаар шууд холбогддог. Тусдаа нууц үг эсвэл Firebase шаардлагагүй.'
+                      : 'Sign in directly with Google OAuth 2.0 + PKCE. No separate password or Firebase login required.'}
                   </p>
                 </div>
 
@@ -732,24 +645,6 @@ export const LoginPage: React.FC = () => {
                     >
                       {isMn ? 'Цуцлах' : 'Cancel'}
                     </button>
-                    {googleStatus?.directGoogleConfigured && !preferDirectGoogle && (
-                      <>
-                        <span aria-hidden="true" className="text-[#475569]">
-                          ·
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            cancelGoogleSignIn();
-                            setPreferDirectGoogle(true);
-                            void launchDirectGooglePopup();
-                          }}
-                          className="text-[#FF5500] hover:text-[#ff7b33] font-semibold cursor-pointer"
-                        >
-                          {isMn ? 'Шууд Google OAuth-аар нэвтрэх' : 'Use Direct Google OAuth'}
-                        </button>
-                      </>
-                    )}
                   </div>
                 )}
 

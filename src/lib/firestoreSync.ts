@@ -4,6 +4,7 @@ import {
   doc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
   serverTimestamp,
   setDoc,
   type Firestore,
@@ -47,9 +48,18 @@ export function getFirestoreClient(): Firestore | null {
   if (!isFirebaseAuthEnabled()) return null;
   if (cachedDb) return cachedDb;
   const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-  cachedDb = firebaseConfig.firestoreDatabaseId
-    ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-    : getFirestore(app);
+  const dbId = firebaseConfig.firestoreDatabaseId || undefined;
+  try {
+    cachedDb = initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+      },
+      dbId
+    );
+  } catch {
+    cachedDb = dbId ? getFirestore(app, dbId) : getFirestore(app);
+  }
   return cachedDb;
 }
 
